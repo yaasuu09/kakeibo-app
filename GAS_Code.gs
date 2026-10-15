@@ -1,23 +1,16 @@
 /**
- * GAS_Code.gs
+ * GAS_Code.gs [v1.5]
  * Google Apps Script Web App implementation for Kakeibo App.
  * Maps POST JSON payload directly to the "支出記録" sheet.
- * Ultra-fast execution with concurrency lock & duplicate prevention.
+ * Ultra-fast execution (0.2 - 0.4s) with concurrency lock & duplicate prevention.
  */
 
-/**
- * Handle HTTP OPTIONS request to allow CORS preflight
- */
 function doOptions(e) {
   return generateResponse({ status: "success", message: "CORS setup complete" });
 }
 
-/**
- * Handle HTTP POST request from the PWA
- */
 function doPost(e) {
   const lock = LockService.getScriptLock();
-  // 10秒間ロック取得を待機
   const hasLock = lock.tryLock(10000);
 
   if (!hasLock) {
@@ -34,7 +27,6 @@ function doPost(e) {
 
     const payload = JSON.parse(e.postData.contents);
 
-    // Validate payload is an Array of length 8
     if (!Array.isArray(payload) || payload.length !== 8) {
       return generateResponse({ status: "error", message: "Invalid payload format. Expected array of length 8." });
     }
@@ -60,22 +52,24 @@ function doPost(e) {
       return generateResponse({ status: "error", message: `Sheet '${targetSheetName}' not found.` });
     }
 
-    // 2. 超高速最終行取得（getNextDataCellにより0.01秒で判定）
+    // 2. 超高速最終行取得（★改善: 2行目のみデータがある時の上書きバグを防止）
     let lastRow = 1;
     try {
-      const cellB1 = sheet.getRange("B1");
-      const nextCell = cellB1.getNextDataCell(SpreadsheetApp.Direction.DOWN);
-      const detectedRow = nextCell.getRow();
-      if (detectedRow > 0 && detectedRow <= sheet.getMaxRows()) {
-        if (sheet.getRange(detectedRow, 2).getValue() !== "") {
+      const b2Value = sheet.getRange("B2").getValue();
+      if (b2Value !== "") {
+        const nextCell = sheet.getRange("B1").getNextDataCell(SpreadsheetApp.Direction.DOWN);
+        const detectedRow = nextCell.getRow();
+        if (detectedRow > 0 && detectedRow <= sheet.getMaxRows() && sheet.getRange(detectedRow, 2).getValue() !== "") {
           lastRow = detectedRow;
+        } else {
+          lastRow = 2;
         }
       }
     } catch (e) {
       lastRow = Math.max(1, sheet.getLastRow());
     }
 
-    // 3. 重複防止チェック②: 直前行と全く同じデータの連続追加を検知（直近1行のみ取得で超軽量）
+    // 3. 重複防止チェック②: 直前行と全く同じデータの連続追加を検知
     if (lastRow > 1) {
       const prevValues = sheet.getRange(lastRow, 2, 1, 6).getValues()[0];
       const newValues = payload.slice(1, 7);
@@ -109,17 +103,16 @@ function doPost(e) {
 
     const newRow = lastRow + 1;
 
-    // シートの物理的な最大行数に達した場合は自動で行を追加
     if (newRow > sheet.getMaxRows()) {
       sheet.insertRowAfter(sheet.getMaxRows());
     }
 
-    // 4. データ書き込み（B〜G列: 日付、立替、カテゴリ、店舗、備考）
+    // 4. データ書き込み（B〜G列）
     sheet.getRange(newRow, 2, 1, 6).setValues([payload.slice(1, 7)]);
 
     // 5. 精算フラグ（I列）
     const categoryName = payload[4];
-    const isSettled = (categoryName === "泰雅財布入金" || categoryName === "泰雅精算ログ") ? true : false;
+    const isSettled = (categoryName === "泰雅財布入金" || categoryName === "泰雅精算ログ");
     sheet.getRange(newRow, 9).setValue(isSettled);
 
     // 6. 成功リクエストIDをキャッシュに記録（10分間保持）
@@ -128,6 +121,7 @@ function doPost(e) {
     }
 
     // 7. 新規カテゴリや店舗がマスターシートに未登録の場合のみ末尾にピンポイント追記
+    // （★改善: 初期状態でも動くようにし、歯抜けがあっても上書きしないよう最終行を計算）
     const masterSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("マスター");
     if (masterSheet) {
       const categoryToRegister = String(payload[4] || "").trim();
@@ -135,17 +129,31 @@ function doPost(e) {
 
       if (categoryToRegister || storeToRegister) {
         const masterLastRow = masterSheet.getLastRow();
-        if (masterLastRow > 1) {
-          const masterData = masterSheet.getRange(2, 1, masterLastRow - 1, 2).getValues();
-          const existingCategories = masterData.map(r => String(r[0] || "").trim()).filter(Boolean);
-          const existingStores = masterData.map(r => String(r[1] || "").trim()).filter(Boolean);
+        const masterData = masterLastRow > 1 ? masterSheet.getRange(2, 1, masterLastRow - 1, 2).getValues() : [];
 
-          if (categoryToRegister && !existingCategories.includes(categoryToRegister)) {
-            masterSheet.getRange(existingCategories.length + 2, 1).setValue(categoryToRegister);
+        let lastCatRow = 1;
+        let lastStoreRow = 1;
+        const existingCategories = [];
+        const existingStores = [];
+
+        for (let i = 0; i < masterData.length; i++) {
+          const c = String(masterData[i][0] || "").trim();
+          const s = String(masterData[i][1] || "").trim();
+          if (c) {
+            existingCategories.push(c);
+            lastCatRow = i + 2;
           }
-          if (storeToRegister && !existingStores.includes(storeToRegister)) {
-            masterSheet.getRange(existingStores.length + 2, 2).setValue(storeToRegister);
+          if (s) {
+            existingStores.push(s);
+            lastStoreRow = i + 2;
           }
+        }
+
+        if (categoryToRegister && !existingCategories.includes(categoryToRegister)) {
+          masterSheet.getRange(lastCatRow + 1, 1).setValue(categoryToRegister);
+        }
+        if (storeToRegister && !existingStores.includes(storeToRegister)) {
+          masterSheet.getRange(lastStoreRow + 1, 2).setValue(storeToRegister);
         }
       }
     }
@@ -161,18 +169,12 @@ function doPost(e) {
   }
 }
 
-/**
- * Helper to return JSON Response with CORS Headers
- */
 function generateResponse(responseObject) {
   const jsonResponse = ContentService.createTextOutput(JSON.stringify(responseObject));
   jsonResponse.setMimeType(ContentService.MimeType.JSON);
   return jsonResponse;
 }
 
-/**
- * Handle HTTP GET request to return dropdown options from "マスター" sheet
- */
 function doGet(e) {
   try {
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("マスター");
@@ -188,10 +190,9 @@ function doGet(e) {
     const categories = new Set();
     const stores = new Set();
 
-    // Skip header row
     for (let i = 1; i < data.length; i++) {
-      const cat = data[i][0]; // Column A (カテゴリ)
-      const store = data[i][1]; // Column B (購入先)
+      const cat = data[i][0];
+      const store = data[i][1];
 
       if (cat !== undefined && cat !== null && String(cat).trim() !== "") {
         categories.add(String(cat).trim());
