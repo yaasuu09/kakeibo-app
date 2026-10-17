@@ -7,6 +7,10 @@ import {
   ExpenseFormData,
   sendExpenseWithRetry,
   DRAFT_STORAGE_KEY,
+  RECENT_HISTORY_KEY,
+  RecentExpenseItem,
+  NEGATIVE_SETTLED_CATEGORIES,
+  SETTLED_ONLY_CATEGORIES,
 } from "@/lib/logic";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -109,12 +113,21 @@ export function ExpenseForm() {
   
   const [categories, setCategories] = useState<string[]>(DEFAULT_CATEGORIES);
   const [stores, setStores] = useState<string[]>(DEFAULT_STORES);
+  const [recentHistory, setRecentHistory] = useState<RecentExpenseItem[]>([]);
   const isInitialized = useRef(false);
+  // Holds the Request ID for the current submission attempt so manual retries reuse the same ID
+  const pendingRequestIdRef = useRef<string | null>(null);
 
   // Next.js internal API Route (Proxies to GAS on server-side with zero CORS/redirect issues)
   const endpointURL = "/api/expense";
 
-  // 1. Initial Mount: Load cached master & restore draft
+  // Helper to update formData and reset pendingRequestIdRef when user modifies fields
+  const updateFormField = <K extends keyof ExpenseFormData>(key: K, value: ExpenseFormData[K]) => {
+    pendingRequestIdRef.current = null;
+    setFormData((prev) => ({ ...prev, [key]: value }));
+  };
+
+  // 1. Initial Mount: Load cached master, recent history & restore draft
   useEffect(() => {
     if (typeof window !== "undefined") {
       try {
@@ -127,6 +140,11 @@ export function ExpenseForm() {
         if (cachedSts) {
           const parsed = JSON.parse(cachedSts);
           if (Array.isArray(parsed) && parsed.length > 0) setStores(parsed);
+        }
+        const cachedHistory = localStorage.getItem(RECENT_HISTORY_KEY);
+        if (cachedHistory) {
+          const parsed = JSON.parse(cachedHistory);
+          if (Array.isArray(parsed)) setRecentHistory(parsed.slice(0, 3));
         }
 
         const savedDraft = localStorage.getItem(DRAFT_STORAGE_KEY);
@@ -154,6 +172,24 @@ export function ExpenseForm() {
         isInitialized.current = true;
       }
     }
+  }, []);
+
+  // 1b. Auto-refresh date when PWA returns from background on a new day (if form is empty)
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        setFormData((prev) => {
+          const hasUnsavedInput = prev.amount > 0 || prev.category || prev.store || prev.memo;
+          const today = getTodayJST();
+          if (!hasUnsavedInput && prev.date !== today) {
+            return { ...prev, date: today };
+          }
+          return prev;
+        });
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
   }, []);
 
   // 2. Real-time Draft Auto-Save: Persist to localStorage whenever formData changes
@@ -205,6 +241,7 @@ export function ExpenseForm() {
   // Clear draft and reset form
   const handleClearDraft = () => {
     triggerHaptic(20);
+    pendingRequestIdRef.current = null;
     if (typeof window !== "undefined") {
       localStorage.removeItem(DRAFT_STORAGE_KEY);
     }
@@ -231,7 +268,9 @@ export function ExpenseForm() {
     setSuccess(false);
 
     try {
-      const payload = formatPayload(formData);
+      // Reuse existing Request ID on manual retry to guarantee idempotency
+      const payload = formatPayload(formData, pendingRequestIdRef.current || undefined);
+      pendingRequestIdRef.current = payload[0];
       console.log("Sending payload:", payload);
       
       // Resilient fast retry
@@ -247,9 +286,37 @@ export function ExpenseForm() {
       triggerHaptic(40);
       setSuccess(true);
       setIsDraftRestored(false);
+      pendingRequestIdRef.current = null;
+
+      // Immediately sync newly entered store/category into local state & cache
+      const trimmedStore = (formData.store || "").trim();
+      if (trimmedStore && !stores.includes(trimmedStore)) {
+        const updatedStores = [...stores, trimmedStore];
+        setStores(updatedStores);
+        if (typeof window !== "undefined") {
+          localStorage.setItem(CACHE_KEY_STORES, JSON.stringify(updatedStores));
+        }
+      }
+
+      // Record in recent submission history (last 3 items)
+      const now = new Date();
+      const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+      const newHistoryItem: RecentExpenseItem = {
+        id: payload[0],
+        date: formData.date,
+        payer: formData.payer,
+        amount: formData.amount,
+        category: formData.category,
+        store: trimmedStore,
+        memo: (formData.memo || "").trim(),
+        submittedAt: hhmm,
+      };
+      const updatedHistory = [newHistoryItem, ...recentHistory].slice(0, 3);
+      setRecentHistory(updatedHistory);
       
       if (typeof window !== "undefined") {
         localStorage.removeItem(DRAFT_STORAGE_KEY);
+        localStorage.setItem(RECENT_HISTORY_KEY, JSON.stringify(updatedHistory));
       }
 
       setFormData((prev) => ({
@@ -275,6 +342,10 @@ export function ExpenseForm() {
       setRetryStatus(null);
     }
   };
+
+  const todayJST = getTodayJST();
+  const isNegativeCategory = NEGATIVE_SETTLED_CATEGORIES.includes(formData.category);
+  const isSettledOnlyCategory = SETTLED_ONLY_CATEGORIES.includes(formData.category);
 
   return (
     <form onSubmit={handleSubmit} className="space-y-6 max-w-md mx-auto p-4 animate-in fade-in duration-500">
@@ -320,13 +391,27 @@ export function ExpenseForm() {
 
       {/* Date */}
       <div className="space-y-2">
-        <Label htmlFor="date">日付</Label>
+        <div className="flex justify-between items-center">
+          <Label htmlFor="date">日付</Label>
+          {formData.date !== todayJST && (
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic(10);
+                updateFormField("date", todayJST);
+              }}
+              className="text-xs font-semibold text-primary hover:underline cursor-pointer"
+            >
+              今日 ({todayJST.slice(5).replace("-", "/")}) に戻す
+            </button>
+          )}
+        </div>
         <Input
           id="date"
           type="date"
           value={formData.date}
           required
-          onChange={(e) => setFormData({ ...formData, date: e.target.value })}
+          onChange={(e) => updateFormField("date", e.target.value)}
           className="text-lg py-6"
         />
       </div>
@@ -341,7 +426,7 @@ export function ExpenseForm() {
             className="h-16 text-xl font-bold rounded-2xl transition-all shadow-sm active:scale-[0.98]"
             onClick={() => {
               triggerHaptic(10);
-              setFormData({ ...formData, payer: "泰孝" });
+              updateFormField("payer", "泰孝");
               if (typeof window !== "undefined") {
                 localStorage.setItem("lastSelectedPayer", "泰孝");
               }
@@ -355,7 +440,7 @@ export function ExpenseForm() {
             className="h-16 text-xl font-bold rounded-2xl transition-all shadow-sm active:scale-[0.98]"
             onClick={() => {
               triggerHaptic(10);
-              setFormData({ ...formData, payer: "沙紀" });
+              updateFormField("payer", "沙紀");
               if (typeof window !== "undefined") {
                 localStorage.setItem("lastSelectedPayer", "沙紀");
               }
@@ -369,7 +454,14 @@ export function ExpenseForm() {
       {/* Amount (Keypad Style Input) */}
       <div className="space-y-2">
         <div className="flex justify-between items-center">
-          <Label htmlFor="amount">金額 (¥)</Label>
+          <div className="flex items-baseline gap-2">
+            <Label htmlFor="amount">金額 (¥)</Label>
+            {formData.amount > 0 && (
+              <span className="text-sm font-bold text-primary">
+                {isNegativeCategory ? `-¥${formData.amount.toLocaleString()}` : `¥${formData.amount.toLocaleString()}`}
+              </span>
+            )}
+          </div>
           <span className="text-xs text-muted-foreground flex items-center gap-1.5 font-medium">
             <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block animate-pulse"></span>
             下書き自動保存
@@ -380,10 +472,15 @@ export function ExpenseForm() {
           id="amount"
           type="number"
           inputMode="numeric"
+          min={1}
           placeholder="0"
           value={formData.amount === 0 ? "" : formData.amount}
           required
-          onChange={(e) => setFormData({ ...formData, amount: Number(e.target.value) })}
+          onChange={(e) => {
+            const raw = e.target.value;
+            const num = raw === "" ? 0 : Math.abs(Math.floor(Number(raw)));
+            updateFormField("amount", Number.isNaN(num) ? 0 : num);
+          }}
           className="text-4xl text-right font-bold h-20 placeholder:text-muted-foreground/40 rounded-2xl shadow-inner tracking-wider"
         />
       </div>
@@ -394,7 +491,7 @@ export function ExpenseForm() {
         <Select
           required
           value={formData.category}
-          onValueChange={(val: string | null) => setFormData({ ...formData, category: val || "" })}
+          onValueChange={(val: string | null) => updateFormField("category", val || "")}
         >
           <SelectTrigger className="h-14 text-lg">
             <SelectValue placeholder="カテゴリを選択" />
@@ -407,6 +504,13 @@ export function ExpenseForm() {
             ))}
           </SelectContent>
         </Select>
+        {(isNegativeCategory || isSettledOnlyCategory) && (
+          <p className="text-xs text-muted-foreground pl-1 animate-in fade-in">
+            {isNegativeCategory
+              ? "💡 「泰雅財布入金」は自動的にマイナス金額・精算済として記録されます"
+              : "💡 「泰雅精算ログ」は自動的に精算済として記録されます"}
+          </p>
+        )}
       </div>
 
       {/* Store */}
@@ -415,7 +519,7 @@ export function ExpenseForm() {
         <StoreCombobox
           options={stores}
           value={formData.store || ""}
-          onChange={(val) => setFormData({ ...formData, store: val })}
+          onChange={(val) => updateFormField("store", val)}
         />
       </div>
 
@@ -427,7 +531,7 @@ export function ExpenseForm() {
           type="text"
           placeholder="補足情報など"
           value={formData.memo || ""}
-          onChange={(e) => setFormData({ ...formData, memo: e.target.value })}
+          onChange={(e) => updateFormField("memo", e.target.value)}
           className="text-lg h-14"
         />
       </div>
@@ -464,6 +568,41 @@ export function ExpenseForm() {
           >
             入力内容をリセット
           </button>
+        </div>
+      )}
+
+      {/* Recent Submissions History (Last 3 items on this device) */}
+      {recentHistory.length > 0 && (
+        <div className="pt-4 border-t border-border/60 space-y-2.5">
+          <div className="flex items-center justify-between text-xs text-muted-foreground font-medium px-1">
+            <span>直近の記録履歴（この端末）</span>
+            <span>最新{recentHistory.length}件</span>
+          </div>
+          <div className="space-y-1.5">
+            {recentHistory.map((item) => (
+              <div
+                key={item.id}
+                className="flex items-center justify-between text-xs bg-muted/40 border border-border/50 rounded-xl px-3 py-2 text-muted-foreground"
+              >
+                <div className="flex items-center gap-2 min-w-0 flex-1 pr-2">
+                  <span className="font-mono shrink-0">{item.date.slice(5).replace("-", "/")}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-secondary text-secondary-foreground font-semibold shrink-0">
+                    {item.payer}
+                  </span>
+                  <span className="font-medium text-foreground truncate">
+                    {item.category}
+                    {item.store ? `・${item.store}` : ""}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="font-bold text-foreground">
+                    ¥{item.amount.toLocaleString()}
+                  </span>
+                  <span className="text-[10px] opacity-70">{item.submittedAt}</span>
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
       )}
     </form>

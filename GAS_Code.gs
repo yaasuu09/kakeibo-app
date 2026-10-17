@@ -1,8 +1,8 @@
 /**
- * GAS_Code.gs [v1.5]
+ * GAS_Code.gs [v1.6]
  * Google Apps Script Web App implementation for Kakeibo App.
  * Maps POST JSON payload directly to the "支出記録" sheet.
- * Ultra-fast execution (0.2 - 0.4s) with concurrency lock & duplicate prevention.
+ * Ultra-fast execution (0.2 - 0.4s) with concurrency lock, flush & duplicate prevention.
  */
 
 function doOptions(e) {
@@ -52,17 +52,20 @@ function doPost(e) {
       return generateResponse({ status: "error", message: `Sheet '${targetSheetName}' not found.` });
     }
 
-    // 2. 超高速最終行取得（★改善: 2行目のみデータがある時の上書きバグを防止）
+    // 2. 超高速最終行取得（★v1.6改善: シート最下部から上方向(Direction.UP)に探索することで、途中に空白行があっても確実に本当の最終行を取得）
     let lastRow = 1;
     try {
-      const b2Value = sheet.getRange("B2").getValue();
-      if (b2Value !== "") {
-        const nextCell = sheet.getRange("B1").getNextDataCell(SpreadsheetApp.Direction.DOWN);
-        const detectedRow = nextCell.getRow();
-        if (detectedRow > 0 && detectedRow <= sheet.getMaxRows() && sheet.getRange(detectedRow, 2).getValue() !== "") {
+      const maxRows = sheet.getMaxRows();
+      const bottomVal = sheet.getRange(maxRows, 2).getValue();
+      if (bottomVal !== "") {
+        lastRow = maxRows;
+      } else {
+        const upCell = sheet.getRange(maxRows, 2).getNextDataCell(SpreadsheetApp.Direction.UP);
+        const detectedRow = upCell.getRow();
+        if (detectedRow >= 2 && sheet.getRange(detectedRow, 2).getValue() !== "") {
           lastRow = detectedRow;
         } else {
-          lastRow = 2;
+          lastRow = 1;
         }
       }
     } catch (e) {
@@ -110,9 +113,9 @@ function doPost(e) {
     // 4. データ書き込み（B〜G列）
     sheet.getRange(newRow, 2, 1, 6).setValues([payload.slice(1, 7)]);
 
-    // 5. 精算フラグ（I列）
-    const categoryName = payload[4];
-    const isSettled = (categoryName === "泰雅財布入金" || categoryName === "泰雅精算ログ");
+    // 5. 精算フラグ（I列）: フロントエンド判定値またはカテゴリ名で判定
+    const categoryName = String(payload[4] || "").trim();
+    const isSettled = Boolean(payload[7]) || (categoryName === "泰雅財布入金" || categoryName === "泰雅精算ログ");
     sheet.getRange(newRow, 9).setValue(isSettled);
 
     // 6. 成功リクエストIDをキャッシュに記録（10分間保持）
@@ -121,10 +124,9 @@ function doPost(e) {
     }
 
     // 7. 新規カテゴリや店舗がマスターシートに未登録の場合のみ末尾にピンポイント追記
-    // （★改善: 初期状態でも動くようにし、歯抜けがあっても上書きしないよう最終行を計算）
     const masterSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("マスター");
     if (masterSheet) {
-      const categoryToRegister = String(payload[4] || "").trim();
+      const categoryToRegister = categoryName;
       const storeToRegister = String(payload[5] || "").trim();
 
       if (categoryToRegister || storeToRegister) {
@@ -157,6 +159,9 @@ function doPost(e) {
         }
       }
     }
+
+    // 8. ロック解放前にスプレッドシートへの変更を確実に物理反映
+    SpreadsheetApp.flush();
 
     return generateResponse({
       status: "success",
@@ -208,5 +213,82 @@ function doGet(e) {
     });
   } catch (error) {
     return generateResponse({ status: "error", message: error.toString() });
+  }
+}
+
+/**
+ * 店舗表記ゆれ一括クレンジング＆マスター重複整理用ユーティリティ関数
+ * （必要な時にGASエディタから手動実行可能）
+ */
+function runDataCleansing() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  const mapping = {
+    "サーティーワン": "サーティワン アイスクリーム",
+    "あおば": "食品館あおば",
+    "コストコ": "コストコホールセール",
+    "サミット": "サミットストア",
+    "ダイソー": "DAISO",
+    "フジスーパー": "FUJI",
+    "ハマケイ": "やきとり本舗ハマケイ",
+    "スリーエフ": "ローソン・スリーエフ",
+    "市大病院": "横浜市立大学附属病院",
+    "コーナン青果": "コーナン産直館"
+  };
+
+  const recordSheet = ss.getSheetByName("支出記録");
+  if (recordSheet) {
+    const lastRow = recordSheet.getLastRow();
+    if (lastRow > 1) {
+      const range = recordSheet.getRange(2, 6, lastRow - 1, 1);
+      const values = range.getValues();
+      let isUpdated = false;
+
+      for (let i = 0; i < values.length; i++) {
+        const oldName = String(values[i][0] || "").trim();
+        if (mapping[oldName]) {
+          values[i][0] = mapping[oldName];
+          isUpdated = true;
+        }
+      }
+      if (isUpdated) {
+        range.setValues(values);
+      }
+    }
+  }
+
+  const masterSheet = ss.getSheetByName("マスター");
+  if (masterSheet) {
+    const lastRowM = masterSheet.getLastRow();
+    if (lastRowM > 1) {
+      const rangeM = masterSheet.getRange(2, 2, lastRowM - 1, 1);
+      const valuesM = rangeM.getValues();
+      const uniqueStores = new Set();
+
+      for (let j = 0; j < valuesM.length; j++) {
+        let storeName = String(valuesM[j][0] || "").trim();
+        if (!storeName) continue;
+        if (mapping[storeName]) {
+          storeName = mapping[storeName];
+        }
+        uniqueStores.add(storeName);
+      }
+
+      const cleanArray = Array.from(uniqueStores);
+      const newValuesM = [];
+      for (let k = 0; k < valuesM.length; k++) {
+        newValuesM.push([k < cleanArray.length ? cleanArray[k] : ""]);
+      }
+
+      rangeM.setValues(newValuesM);
+    }
+  }
+
+  const msg = "✨ データクレンジング（一括置換＆マスター重複整理）が完了しました！";
+  console.log(msg);
+  try {
+    SpreadsheetApp.getUi().alert(msg);
+  } catch (e) {
+    // エディタから直接実行した場合はコンソール出力のみで正常終了
   }
 }

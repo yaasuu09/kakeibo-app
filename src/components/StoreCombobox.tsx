@@ -39,19 +39,50 @@ export function StoreCombobox({ options, value, onChange, isLoading }: StoreComb
     setOpen(false);
   };
 
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") {
+      e.preventDefault(); // 親フォームの誤送信を防止
+      const trimmed = search.trim();
+      if (!trimmed) return;
+      if (filtered.length === 1) {
+        handleSelect(filtered[0]);
+      } else {
+        handleSelect(trimmed);
+      }
+    } else if (e.key === "Escape") {
+      setOpen(false);
+    }
+  };
+
   return (
     <div className="relative w-full" ref={containerRef}>
-      <button
-        type="button"
-        disabled={isLoading}
-        onClick={() => setOpen((prev) => !prev)}
-        className="flex h-14 w-full items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-lg shadow-sm ring-offset-background placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50 text-left"
-      >
-        <span className={value ? "text-foreground font-medium truncate" : "text-muted-foreground truncate"}>
-          {value || (isLoading ? "読み込み中..." : "店舗を選択・入力")}
-        </span>
-        <ChevronDown className="h-5 w-5 shrink-0 opacity-50 ml-2" />
-      </button>
+      <div className="relative flex items-center">
+        <button
+          type="button"
+          disabled={isLoading}
+          onClick={() => setOpen((prev) => !prev)}
+          className="flex h-14 w-full items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-lg shadow-sm ring-offset-background placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50 text-left"
+        >
+          <span className={value ? "text-foreground font-medium truncate pr-8" : "text-muted-foreground truncate"}>
+            {value || (isLoading ? "読み込み中..." : "店舗を選択・入力")}
+          </span>
+          <ChevronDown className="h-5 w-5 shrink-0 opacity-50 ml-2" />
+        </button>
+
+        {value && !isLoading && (
+          <button
+            type="button"
+            aria-label="店舗選択をクリア"
+            onClick={(e) => {
+              e.stopPropagation();
+              onChange("");
+            }}
+            className="absolute right-9 p-1.5 text-muted-foreground hover:text-foreground hover:bg-accent rounded-full transition-colors cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        )}
+      </div>
 
       {open && (
         <div className="absolute z-50 mt-1 w-full rounded-md border bg-popover text-popover-foreground shadow-lg outline-none animate-in fade-in-0 duration-150">
@@ -60,7 +91,8 @@ export function StoreCombobox({ options, value, onChange, isLoading }: StoreComb
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="店舗名を入力して検索..."
+              onKeyDown={handleKeyDown}
+              placeholder="店舗名を入力して検索・追加..."
               className="flex h-12 w-full rounded-md bg-transparent py-2 text-base outline-none placeholder:text-muted-foreground"
             />
             {search && (
