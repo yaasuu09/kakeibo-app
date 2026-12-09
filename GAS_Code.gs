@@ -1,17 +1,15 @@
 /**
- * GAS_Code.gs [v1.8]
+ * GAS_Code.gs [v1.9]
  * Google Apps Script Web App & Spreadsheet Menu implementation for Kakeibo App.
  * - Web App (doPost/doGet): Ultra-fast execution with concurrency lock, flush & duplicate prevention.
  * - Spreadsheet Menu (onOpen): One-click transfer of categorized rows from "📥明細候補" to "支出記録"
- *   with automatic archiving of all reviewed rows (transferred & personal/excluded) into hidden "📦明細アーカイブ".
+ *   with automatic archiving of all reviewed rows into hidden "📦明細アーカイブ".
  */
 
 const RECORD_SHEET_NAME = "支出記録";
 const MASTER_SHEET_NAME = "マスター";
 const CANDIDATE_SHEET_NAME = "📥明細候補";
 const ARCHIVE_SHEET_NAME = "📦明細アーカイブ";
-const NEGATIVE_SETTLED_CATEGORIES = ["泰雅財布入金"];
-const SETTLED_ONLY_CATEGORIES = ["泰雅精算ログ"];
 
 /**
  * スプレッドシートを開いたときにカスタムメニューを追加
@@ -113,13 +111,9 @@ function doPost(e) {
     // 4. データ書き込み（B〜G列）
     sheet.getRange(newRow, 2, 1, 6).setValues([payload.slice(1, 7)]);
 
-    // 5. 精算フラグ（I列）: フロントエンド判定値またはカテゴリ名で判定
+    // 5. 精算フラグ（I列）
     const categoryName = String(payload[4] || "").trim();
-    const isSettled =
-      Boolean(payload[7]) ||
-      NEGATIVE_SETTLED_CATEGORIES.includes(categoryName) ||
-      SETTLED_ONLY_CATEGORIES.includes(categoryName);
-    sheet.getRange(newRow, 9).setValue(isSettled);
+    sheet.getRange(newRow, 9).setValue(Boolean(payload[7]));
 
     // 6. 成功リクエストIDをキャッシュに記録（10分間保持）
     if (requestId) {
@@ -187,7 +181,7 @@ function doGet(e) {
 }
 
 /**
- * メイン転記処理（v1.8）:
+ * メイン転記処理:
  * 「📥明細候補」シートのカテゴリ(E列)が入力済みの行を「支出記録」へ一括転記し、
  * カテゴリ空欄の行（個人消費・除外）も含めて選別済みの全行を「📦明細アーカイブ」へ退避して候補シートをクリアする。
  * （※シート上に配置した図形ボタンにもこの関数名 `transferCategorizedAndArchive` をそのまま割当可能）
@@ -263,22 +257,18 @@ function transferCategorizedAndArchive() {
         continue;
       }
 
-      const isNegativeCategory = NEGATIVE_SETTLED_CATEGORIES.includes(category);
-      const isSettled = isNegativeCategory || SETTLED_ONLY_CATEGORIES.includes(category);
-      const processedAmount = isNegativeCategory ? -Math.abs(amount) : amount;
-
       transferTargets.push({
-        recordRow: [dateStr, processedAmount, "", category, store, memo],
-        amountForSum: processedAmount,
+        recordRow: [dateStr, amount, "", category, store, memo],
+        amountForSum: amount,
         category: category,
         store: store,
-        isSettled: isSettled
+        isSettled: false
       });
 
       archiveItems.push({
         result: "転記済",
         dateStr: dateStr,
-        amount: processedAmount,
+        amount: amount,
         category: category,
         store: store,
         memo: memo,
@@ -473,18 +463,14 @@ function transferCheckedCandidates() {
       continue;
     }
 
-    const isNegativeCategory = NEGATIVE_SETTLED_CATEGORIES.includes(category);
-    const isSettled = isNegativeCategory || SETTLED_ONLY_CATEGORIES.includes(category);
-    const processedAmount = isNegativeCategory ? -Math.abs(amount) : amount;
-
     targets.push({
       dataIndex: i,
       rowNum: rowNum,
-      recordRow: [dateStr, processedAmount, "", category, store, memo],
-      amountForSum: processedAmount,
+      recordRow: [dateStr, amount, "", category, store, memo],
+      amountForSum: amount,
       category: category,
       store: store,
-      isSettled: isSettled
+      isSettled: false
     });
   }
 

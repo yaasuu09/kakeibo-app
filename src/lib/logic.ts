@@ -31,10 +31,6 @@ export function getTodayJST(): string {
   return `${year}-${month}-${day}`;
 }
 
-// カテゴリのビジネスルール定義（将来カテゴリが増減した際もここだけで管理可能）
-export const NEGATIVE_SETTLED_CATEGORIES = ["泰雅財布入金"]; // マイナス計上 ＆ 精算済にするカテゴリ
-export const SETTLED_ONLY_CATEGORIES = ["泰雅精算ログ"];     // 精算済にするカテゴリ
-
 /**
  * Generates a unique Request ID for idempotency.
  */
@@ -53,23 +49,11 @@ export function formatPayload(data: ExpenseFormData, existingRequestId?: string)
   }
 
   const id = existingRequestId || generateRequestId(data.date);
-
-  // Apply Business Logic
-  let processedAmount = data.amount;
-  let settled = false;
-
-  if (NEGATIVE_SETTLED_CATEGORIES.includes(data.category)) {
-    processedAmount = processedAmount * -1;
-    settled = true;
-  } else if (SETTLED_ONLY_CATEGORIES.includes(data.category)) {
-    settled = true;
-  } else {
-    settled = false;
-  }
+  const settled = false;
 
   // Payer amounts
-  const yasutakaPaid = data.payer === "泰孝" ? processedAmount : "";
-  const sakiPaid = data.payer === "沙紀" ? processedAmount : "";
+  const yasutakaPaid = data.payer === "泰孝" ? data.amount : "";
+  const sakiPaid = data.payer === "沙紀" ? data.amount : "";
 
   return [
     id,

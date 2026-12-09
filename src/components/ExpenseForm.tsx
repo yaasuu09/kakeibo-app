@@ -9,8 +9,6 @@ import {
   DRAFT_STORAGE_KEY,
   RECENT_HISTORY_KEY,
   RecentExpenseItem,
-  NEGATIVE_SETTLED_CATEGORIES,
-  SETTLED_ONLY_CATEGORIES,
 } from "@/lib/logic";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -41,8 +39,6 @@ const DEFAULT_CATEGORIES = [
   "割り勘",
   "泰雅立替",
   "両親立替",
-  "泰雅財布入金",
-  "泰雅精算ログ",
   "泰孝100％計上",
   "沙紀100％計上",
 ];
@@ -344,8 +340,6 @@ export function ExpenseForm() {
   };
 
   const todayJST = getTodayJST();
-  const isNegativeCategory = NEGATIVE_SETTLED_CATEGORIES.includes(formData.category);
-  const isSettledOnlyCategory = SETTLED_ONLY_CATEGORIES.includes(formData.category);
 
   return (
     <form onSubmit={handleSubmit} className="space-y-6 max-w-md mx-auto p-4 animate-in fade-in duration-500">
@@ -458,7 +452,7 @@ export function ExpenseForm() {
             <Label htmlFor="amount">金額 (¥)</Label>
             {formData.amount > 0 && (
               <span className="text-sm font-bold text-primary">
-                {isNegativeCategory ? `-¥${formData.amount.toLocaleString()}` : `¥${formData.amount.toLocaleString()}`}
+                ¥{formData.amount.toLocaleString()}
               </span>
             )}
           </div>
@@ -504,13 +498,6 @@ export function ExpenseForm() {
             ))}
           </SelectContent>
         </Select>
-        {(isNegativeCategory || isSettledOnlyCategory) && (
-          <p className="text-xs text-muted-foreground pl-1 animate-in fade-in">
-            {isNegativeCategory
-              ? "💡 「泰雅財布入金」は自動的にマイナス金額・精算済として記録されます"
-              : "💡 「泰雅精算ログ」は自動的に精算済として記録されます"}
-          </p>
-        )}
       </div>
 
       {/* Store */}
