@@ -1,9 +1,28 @@
 /**
- * GAS_Code.gs [v1.6]
- * Google Apps Script Web App implementation for Kakeibo App.
- * Maps POST JSON payload directly to the "支出記録" sheet.
- * Ultra-fast execution (0.2 - 0.4s) with concurrency lock, flush & duplicate prevention.
+ * GAS_Code.gs [v1.7]
+ * Google Apps Script Web App & Spreadsheet Menu implementation for Kakeibo App.
+ * - Web App (doPost/doGet): Ultra-fast execution with concurrency lock, flush & duplicate prevention.
+ * - Spreadsheet Menu (onOpen): One-click transfer from "📥明細候補" to "支出記録" & cleanup.
  */
+
+const RECORD_SHEET_NAME = "支出記録";
+const MASTER_SHEET_NAME = "マスター";
+const CANDIDATE_SHEET_NAME = "📥明細候補";
+const NEGATIVE_SETTLED_CATEGORIES = ["泰雅財布入金"];
+const SETTLED_ONLY_CATEGORIES = ["泰雅精算ログ"];
+
+/**
+ * スプレッドシートを開いたときにカスタムメニューを追加
+ */
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu("📋 家計簿ツール")
+    .addItem("✅ チェック行を支出記録へ転記", "transferCheckedCandidates")
+    .addItem("🧹 転記済・除外行をクリア", "clearProcessedCandidates")
+    .addSeparator()
+    .addItem("✨ 店舗表記ゆれ一括クレンジング", "runDataCleansing")
+    .addToUi();
+}
 
 function doOptions(e) {
   return generateResponse({ status: "success", message: "CORS setup complete" });
@@ -46,43 +65,21 @@ function doPost(e) {
       }
     }
 
-    const targetSheetName = "支出記録";
-    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(targetSheetName);
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName(RECORD_SHEET_NAME);
     if (!sheet) {
-      return generateResponse({ status: "error", message: `Sheet '${targetSheetName}' not found.` });
+      return generateResponse({ status: "error", message: `Sheet '${RECORD_SHEET_NAME}' not found.` });
     }
 
-    // 2. 超高速最終行取得（★v1.6改善: シート最下部から上方向(Direction.UP)に探索することで、途中に空白行があっても確実に本当の最終行を取得）
-    let lastRow = 1;
-    try {
-      const maxRows = sheet.getMaxRows();
-      const bottomVal = sheet.getRange(maxRows, 2).getValue();
-      if (bottomVal !== "") {
-        lastRow = maxRows;
-      } else {
-        const upCell = sheet.getRange(maxRows, 2).getNextDataCell(SpreadsheetApp.Direction.UP);
-        const detectedRow = upCell.getRow();
-        if (detectedRow >= 2 && sheet.getRange(detectedRow, 2).getValue() !== "") {
-          lastRow = detectedRow;
-        } else {
-          lastRow = 1;
-        }
-      }
-    } catch (e) {
-      lastRow = Math.max(1, sheet.getLastRow());
-    }
+    // 2. 超高速最終行取得（B列の最下部から上方向に本当の最終行を探索）
+    const lastRow = getActualLastRow_(sheet);
 
     // 3. 重複防止チェック②: 直前行と全く同じデータの連続追加を検知
     if (lastRow > 1) {
       const prevValues = sheet.getRange(lastRow, 2, 1, 6).getValues()[0];
       const newValues = payload.slice(1, 7);
 
-      let prevDateStr = "";
-      if (prevValues[0] instanceof Date) {
-        prevDateStr = Utilities.formatDate(prevValues[0], Session.getScriptTimeZone(), "yyyy-MM-dd");
-      } else {
-        prevDateStr = String(prevValues[0] || "").trim();
-      }
+      const prevDateStr = formatDateCell_(prevValues[0]);
       const newDateStr = String(newValues[0] || "").trim();
 
       const isSameDate = prevDateStr === newDateStr;
@@ -115,7 +112,10 @@ function doPost(e) {
 
     // 5. 精算フラグ（I列）: フロントエンド判定値またはカテゴリ名で判定
     const categoryName = String(payload[4] || "").trim();
-    const isSettled = Boolean(payload[7]) || (categoryName === "泰雅財布入金" || categoryName === "泰雅精算ログ");
+    const isSettled =
+      Boolean(payload[7]) ||
+      NEGATIVE_SETTLED_CATEGORIES.includes(categoryName) ||
+      SETTLED_ONLY_CATEGORIES.includes(categoryName);
     sheet.getRange(newRow, 9).setValue(isSettled);
 
     // 6. 成功リクエストIDをキャッシュに記録（10分間保持）
@@ -124,41 +124,8 @@ function doPost(e) {
     }
 
     // 7. 新規カテゴリや店舗がマスターシートに未登録の場合のみ末尾にピンポイント追記
-    const masterSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("マスター");
-    if (masterSheet) {
-      const categoryToRegister = categoryName;
-      const storeToRegister = String(payload[5] || "").trim();
-
-      if (categoryToRegister || storeToRegister) {
-        const masterLastRow = masterSheet.getLastRow();
-        const masterData = masterLastRow > 1 ? masterSheet.getRange(2, 1, masterLastRow - 1, 2).getValues() : [];
-
-        let lastCatRow = 1;
-        let lastStoreRow = 1;
-        const existingCategories = [];
-        const existingStores = [];
-
-        for (let i = 0; i < masterData.length; i++) {
-          const c = String(masterData[i][0] || "").trim();
-          const s = String(masterData[i][1] || "").trim();
-          if (c) {
-            existingCategories.push(c);
-            lastCatRow = i + 2;
-          }
-          if (s) {
-            existingStores.push(s);
-            lastStoreRow = i + 2;
-          }
-        }
-
-        if (categoryToRegister && !existingCategories.includes(categoryToRegister)) {
-          masterSheet.getRange(lastCatRow + 1, 1).setValue(categoryToRegister);
-        }
-        if (storeToRegister && !existingStores.includes(storeToRegister)) {
-          masterSheet.getRange(lastStoreRow + 1, 2).setValue(storeToRegister);
-        }
-      }
-    }
+    const storeName = String(payload[5] || "").trim();
+    registerToMasterIfNeeded_(ss, categoryName ? [categoryName] : [], storeName ? [storeName] : []);
 
     // 8. ロック解放前にスプレッドシートへの変更を確実に物理反映
     SpreadsheetApp.flush();
@@ -182,9 +149,9 @@ function generateResponse(responseObject) {
 
 function doGet(e) {
   try {
-    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("マスター");
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(MASTER_SHEET_NAME);
     if (!sheet) {
-      return generateResponse({ status: "error", message: "Sheet 'マスター' not found." });
+      return generateResponse({ status: "error", message: `Sheet '${MASTER_SHEET_NAME}' not found.` });
     }
 
     const data = sheet.getDataRange().getValues();
@@ -217,8 +184,310 @@ function doGet(e) {
 }
 
 /**
+ * 「📥明細候補」シートで取込チェック(A列=TRUE)が入った未転記行を「支出記録」シートへ一括転記
+ */
+function transferCheckedCandidates() {
+  const ui = SpreadsheetApp.getUi();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const candidateSheet = ss.getSheetByName(CANDIDATE_SHEET_NAME);
+  const recordSheet = ss.getSheetByName(RECORD_SHEET_NAME);
+
+  if (!candidateSheet) {
+    ui.alert(`シート「${CANDIDATE_SHEET_NAME}」が見つかりません。`);
+    return;
+  }
+  if (!recordSheet) {
+    ui.alert(`シート「${RECORD_SHEET_NAME}」が見つかりません。`);
+    return;
+  }
+
+  const lastCandidateRow = candidateSheet.getLastRow();
+  if (lastCandidateRow <= 1) {
+    ui.alert("「📥明細候補」にデータがありません。");
+    return;
+  }
+
+  const candidateData = candidateSheet.getRange(2, 1, lastCandidateRow - 1, 10).getValues();
+  const targets = [];
+  const validationErrors = [];
+
+  for (let i = 0; i < candidateData.length; i++) {
+    const row = candidateData[i];
+    const rowNum = i + 2;
+    const isChecked = row[0] === true;
+    const status = String(row[1] || "").trim();
+
+    if (!isChecked || status === "転記済") {
+      continue;
+    }
+
+    const dateStr = formatDateCell_(row[2]);
+    const rawAmount = row[3];
+    const amount = typeof rawAmount === "number" ? rawAmount : Number(String(rawAmount || "").replace(/[,¥￥\s]/g, ""));
+    const category = String(row[4] || "").trim();
+    const store = String(row[5] || "").trim();
+    const memo = String(row[6] || "").trim();
+
+    if (!dateStr) {
+      validationErrors.push(`${rowNum}行目: 日付が空です`);
+      continue;
+    }
+    if (!Number.isFinite(amount) || amount === 0) {
+      validationErrors.push(`${rowNum}行目: 金額が正しくありません`);
+      continue;
+    }
+    if (!category) {
+      validationErrors.push(`${rowNum}行目: カテゴリが未選択です`);
+      continue;
+    }
+
+    const isNegativeCategory = NEGATIVE_SETTLED_CATEGORIES.includes(category);
+    const isSettled = isNegativeCategory || SETTLED_ONLY_CATEGORIES.includes(category);
+    const processedAmount = isNegativeCategory ? -Math.abs(amount) : amount;
+
+    targets.push({
+      dataIndex: i,
+      rowNum: rowNum,
+      recordRow: [dateStr, processedAmount, "", category, store, memo],
+      amountForSum: processedAmount,
+      category: category,
+      store: store,
+      isSettled: isSettled
+    });
+  }
+
+  if (validationErrors.length > 0) {
+    ui.alert(
+      "入力不足のため転記を中断しました",
+      "以下の行を修正してから再度実行してください：\n\n" + validationErrors.join("\n"),
+      ui.ButtonSet.OK
+    );
+    return;
+  }
+
+  if (targets.length === 0) {
+    ui.alert("転記対象（取込チェックON かつ 未転記）の行がありません。");
+    return;
+  }
+
+  const totalAmount = targets.reduce((sum, item) => sum + item.amountForSum, 0);
+  const confirm = ui.alert(
+    "支出記録への転記確認",
+    `選択された ${targets.length} 件（合計 ¥${totalAmount.toLocaleString()}）を「${RECORD_SHEET_NAME}」シートへ転記しますか？`,
+    ui.ButtonSet.YES_NO
+  );
+
+  if (confirm !== ui.Button.YES) {
+    return;
+  }
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    ui.alert("他の書き込み処理が実行中です。数秒後に再度お試しください。");
+    return;
+  }
+
+  try {
+    const lastRecordRow = getActualLastRow_(recordSheet);
+    const startRow = lastRecordRow + 1;
+    const endRow = startRow + targets.length - 1;
+
+    if (endRow > recordSheet.getMaxRows()) {
+      recordSheet.insertRowsAfter(recordSheet.getMaxRows(), endRow - recordSheet.getMaxRows());
+    }
+
+    const rowsToWrite = targets.map((t) => t.recordRow);
+    const settledFlags = targets.map((t) => [t.isSettled]);
+
+    // A列(ID)・H列(合計)のARRAYFORMULAおよびI列チェックボックスを壊さずピンポイント書き込み
+    recordSheet.getRange(startRow, 2, rowsToWrite.length, 6).setValues(rowsToWrite);
+    recordSheet.getRange(startRow, 9, settledFlags.length, 1).setValues(settledFlags);
+
+    // 新規カテゴリ・購入先があればマスターシートへ自動追記
+    registerToMasterIfNeeded_(
+      ss,
+      targets.map((t) => t.category),
+      targets.map((t) => t.store)
+    );
+
+    // 候補シート側の転記済み行を更新（チェック解除＆ステータスを「転記済」に）
+    const statusRange = candidateSheet.getRange(2, 1, candidateData.length, 2);
+    const statusValues = statusRange.getValues();
+    for (let j = 0; j < targets.length; j++) {
+      const idx = targets[j].dataIndex;
+      statusValues[idx][0] = false;
+      statusValues[idx][1] = "転記済";
+    }
+    statusRange.setValues(statusValues);
+
+    SpreadsheetApp.flush();
+
+    ui.alert(
+      "転記完了",
+      `✅ ${targets.length} 件（合計 ¥${totalAmount.toLocaleString()}）を「${RECORD_SHEET_NAME}」の ${startRow}〜${endRow} 行目へ転記しました！`,
+      ui.ButtonSet.OK
+    );
+  } catch (error) {
+    ui.alert("転記エラー", "転記中にエラーが発生しました：\n" + error.toString(), ui.ButtonSet.OK);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * 「📥明細候補」シートからステータスが「転記済」または「除外」の行をクリアし、残りを上詰め
+ * （行削除ではなく値の上書きで行うため、チェックボックス・入力規則・条件付き書式が崩れない）
+ */
+function clearProcessedCandidates() {
+  const ui = SpreadsheetApp.getUi();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const candidateSheet = ss.getSheetByName(CANDIDATE_SHEET_NAME);
+
+  if (!candidateSheet) {
+    ui.alert(`シート「${CANDIDATE_SHEET_NAME}」が見つかりません。`);
+    return;
+  }
+
+  const lastRow = candidateSheet.getLastRow();
+  if (lastRow <= 1) {
+    ui.alert("クリア対象の行がありません。");
+    return;
+  }
+
+  const range = candidateSheet.getRange(2, 1, lastRow - 1, 10);
+  const values = range.getValues();
+
+  const remainingRows = [];
+  let clearCount = 0;
+
+  for (let i = 0; i < values.length; i++) {
+    const row = values[i];
+    const status = String(row[1] || "").trim();
+    const hasContent =
+      status !== "" ||
+      row[2] !== "" ||
+      row[3] !== "" ||
+      String(row[8] || "").trim() !== "";
+
+    if (!hasContent) {
+      continue;
+    }
+
+    if (status === "転記済" || status === "除外") {
+      clearCount++;
+    } else {
+      remainingRows.push(row);
+    }
+  }
+
+  if (clearCount === 0) {
+    ui.alert("ステータスが「転記済」または「除外」の行はありません。");
+    return;
+  }
+
+  const confirm = ui.alert(
+    "処理済み行のクリア確認",
+    `「転記済」「除外」の ${clearCount} 件をクリアし、未転記の ${remainingRows.length} 件を上詰めしますか？`,
+    ui.ButtonSet.YES_NO
+  );
+
+  if (confirm !== ui.Button.YES) {
+    return;
+  }
+
+  const newValues = [];
+  for (let k = 0; k < values.length; k++) {
+    if (k < remainingRows.length) {
+      newValues.push(remainingRows[k]);
+    } else {
+      newValues.push([false, "", "", "", "", "", "", "", "", ""]);
+    }
+  }
+
+  range.setValues(newValues);
+  SpreadsheetApp.flush();
+
+  ui.alert(`🧹 ${clearCount} 件をクリアしました（残り ${remainingRows.length} 件）。`);
+}
+
+/**
+ * 共通ヘルパー: B列の最下部から上方向に探索して本当の最終データ行を取得
+ */
+function getActualLastRow_(sheet) {
+  try {
+    const maxRows = sheet.getMaxRows();
+    const bottomVal = sheet.getRange(maxRows, 2).getValue();
+    if (bottomVal !== "") {
+      return maxRows;
+    }
+    const upCell = sheet.getRange(maxRows, 2).getNextDataCell(SpreadsheetApp.Direction.UP);
+    const detectedRow = upCell.getRow();
+    if (detectedRow >= 2 && sheet.getRange(detectedRow, 2).getValue() !== "") {
+      return detectedRow;
+    }
+    return 1;
+  } catch (e) {
+    return Math.max(1, sheet.getLastRow());
+  }
+}
+
+/**
+ * 共通ヘルパー: Date型または文字列の日付セルを YYYY-MM-DD 文字列へ正規化
+ */
+function formatDateCell_(val) {
+  if (val instanceof Date) {
+    return Utilities.formatDate(val, Session.getScriptTimeZone(), "yyyy-MM-dd");
+  }
+  return String(val || "").trim();
+}
+
+/**
+ * 共通ヘルパー: 未登録のカテゴリ・購入先があれば「マスター」シート末尾にピンポイント追記
+ */
+function registerToMasterIfNeeded_(ss, categoriesToCheck, storesToCheck) {
+  const masterSheet = ss.getSheetByName(MASTER_SHEET_NAME);
+  if (!masterSheet) return;
+
+  const uniqueNewCats = Array.from(new Set((categoriesToCheck || []).map((v) => String(v || "").trim()).filter(Boolean)));
+  const uniqueNewStores = Array.from(new Set((storesToCheck || []).map((v) => String(v || "").trim()).filter(Boolean)));
+
+  if (uniqueNewCats.length === 0 && uniqueNewStores.length === 0) return;
+
+  const masterLastRow = masterSheet.getLastRow();
+  const masterData = masterLastRow > 1 ? masterSheet.getRange(2, 1, masterLastRow - 1, 2).getValues() : [];
+
+  let lastCatRow = 1;
+  let lastStoreRow = 1;
+  const existingCategories = new Set();
+  const existingStores = new Set();
+
+  for (let i = 0; i < masterData.length; i++) {
+    const c = String(masterData[i][0] || "").trim();
+    const s = String(masterData[i][1] || "").trim();
+    if (c) {
+      existingCategories.add(c);
+      lastCatRow = i + 2;
+    }
+    if (s) {
+      existingStores.add(s);
+      lastStoreRow = i + 2;
+    }
+  }
+
+  const catsToAppend = uniqueNewCats.filter((c) => !existingCategories.has(c)).map((c) => [c]);
+  const storesToAppend = uniqueNewStores.filter((s) => !existingStores.has(s)).map((s) => [s]);
+
+  if (catsToAppend.length > 0) {
+    masterSheet.getRange(lastCatRow + 1, 1, catsToAppend.length, 1).setValues(catsToAppend);
+  }
+  if (storesToAppend.length > 0) {
+    masterSheet.getRange(lastStoreRow + 1, 2, storesToAppend.length, 1).setValues(storesToAppend);
+  }
+}
+
+/**
  * 店舗表記ゆれ一括クレンジング＆マスター重複整理用ユーティリティ関数
- * （必要な時にGASエディタから手動実行可能）
+ * （必要な時にスプレッドシートメニューまたはGASエディタから手動実行可能）
  */
 function runDataCleansing() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -236,7 +505,7 @@ function runDataCleansing() {
     "コーナン青果": "コーナン産直館"
   };
 
-  const recordSheet = ss.getSheetByName("支出記録");
+  const recordSheet = ss.getSheetByName(RECORD_SHEET_NAME);
   if (recordSheet) {
     const lastRow = recordSheet.getLastRow();
     if (lastRow > 1) {
@@ -257,7 +526,7 @@ function runDataCleansing() {
     }
   }
 
-  const masterSheet = ss.getSheetByName("マスター");
+  const masterSheet = ss.getSheetByName(MASTER_SHEET_NAME);
   if (masterSheet) {
     const lastRowM = masterSheet.getLastRow();
     if (lastRowM > 1) {
