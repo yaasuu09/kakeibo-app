@@ -1,13 +1,15 @@
 /**
- * GAS_Code.gs [v1.7]
+ * GAS_Code.gs [v1.8]
  * Google Apps Script Web App & Spreadsheet Menu implementation for Kakeibo App.
  * - Web App (doPost/doGet): Ultra-fast execution with concurrency lock, flush & duplicate prevention.
- * - Spreadsheet Menu (onOpen): One-click transfer from "📥明細候補" to "支出記録" & cleanup.
+ * - Spreadsheet Menu (onOpen): One-click transfer of categorized rows from "📥明細候補" to "支出記録"
+ *   with automatic archiving of all reviewed rows (transferred & personal/excluded) into hidden "📦明細アーカイブ".
  */
 
 const RECORD_SHEET_NAME = "支出記録";
 const MASTER_SHEET_NAME = "マスター";
 const CANDIDATE_SHEET_NAME = "📥明細候補";
+const ARCHIVE_SHEET_NAME = "📦明細アーカイブ";
 const NEGATIVE_SETTLED_CATEGORIES = ["泰雅財布入金"];
 const SETTLED_ONLY_CATEGORIES = ["泰雅精算ログ"];
 
@@ -17,9 +19,10 @@ const SETTLED_ONLY_CATEGORIES = ["泰雅精算ログ"];
 function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu("📋 家計簿ツール")
-    .addItem("✅ チェック行を支出記録へ転記", "transferCheckedCandidates")
-    .addItem("🧹 転記済・除外行をクリア", "clearProcessedCandidates")
+    .addItem("🚀 カテゴリ入力済みを一括転記＆アーカイブ", "transferCategorizedAndArchive")
+    .addItem("✅ チェック行のみ転記（個別選択）", "transferCheckedCandidates")
     .addSeparator()
+    .addItem("🧹 転記済・除外行をクリア", "clearProcessedCandidates")
     .addItem("✨ 店舗表記ゆれ一括クレンジング", "runDataCleansing")
     .addToUi();
 }
@@ -184,7 +187,236 @@ function doGet(e) {
 }
 
 /**
- * 「📥明細候補」シートで取込チェック(A列=TRUE)が入った未転記行を「支出記録」シートへ一括転記
+ * メイン転記処理（v1.8）:
+ * 「📥明細候補」シートのカテゴリ(E列)が入力済みの行を「支出記録」へ一括転記し、
+ * カテゴリ空欄の行（個人消費・除外）も含めて選別済みの全行を「📦明細アーカイブ」へ退避して候補シートをクリアする。
+ * （※シート上に配置した図形ボタンにもこの関数名 `transferCategorizedAndArchive` をそのまま割当可能）
+ */
+function transferCategorizedAndArchive() {
+  const ui = SpreadsheetApp.getUi();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const candidateSheet = ss.getSheetByName(CANDIDATE_SHEET_NAME);
+  const recordSheet = ss.getSheetByName(RECORD_SHEET_NAME);
+
+  if (!candidateSheet) {
+    ui.alert(`シート「${CANDIDATE_SHEET_NAME}」が見つかりません。`);
+    return;
+  }
+  if (!recordSheet) {
+    ui.alert(`シート「${RECORD_SHEET_NAME}」が見つかりません。`);
+    return;
+  }
+
+  const lastCandidateRow = candidateSheet.getLastRow();
+  if (lastCandidateRow <= 1) {
+    ui.alert("「📥明細候補」にデータがありません。");
+    return;
+  }
+
+  const range = candidateSheet.getRange(2, 1, lastCandidateRow - 1, 10);
+  const candidateData = range.getValues();
+
+  const transferTargets = [];
+  const archiveItems = [];
+  const validationErrors = [];
+
+  for (let i = 0; i < candidateData.length; i++) {
+    const row = candidateData[i];
+    const rowNum = i + 2;
+    const status = String(row[1] || "").trim();
+    const dateStr = formatDateCell_(row[2]);
+    const rawAmount = row[3];
+    const category = String(row[4] || "").trim();
+    const store = String(row[5] || "").trim();
+    const memo = String(row[6] || "").trim();
+    const source = String(row[7] || "").trim();
+    const rawMerchant = String(row[8] || "").trim();
+    const matchMemo = String(row[9] || "").trim();
+
+    const hasContent =
+      dateStr !== "" ||
+      rawAmount !== "" ||
+      category !== "" ||
+      store !== "" ||
+      memo !== "" ||
+      rawMerchant !== "";
+
+    if (!hasContent) {
+      continue;
+    }
+
+    const amount =
+      typeof rawAmount === "number"
+        ? rawAmount
+        : Number(String(rawAmount || "").replace(/[,¥￥\s]/g, ""));
+
+    // カテゴリが入っている＆ステータスが「転記済」「除外」でない行は支出記録へ転記
+    const shouldTransfer = category !== "" && status !== "転記済" && status !== "除外";
+
+    if (shouldTransfer) {
+      if (!dateStr) {
+        validationErrors.push(`${rowNum}行目: 日付が空です`);
+        continue;
+      }
+      if (!Number.isFinite(amount) || amount === 0) {
+        validationErrors.push(`${rowNum}行目: 金額が正しくありません`);
+        continue;
+      }
+
+      const isNegativeCategory = NEGATIVE_SETTLED_CATEGORIES.includes(category);
+      const isSettled = isNegativeCategory || SETTLED_ONLY_CATEGORIES.includes(category);
+      const processedAmount = isNegativeCategory ? -Math.abs(amount) : amount;
+
+      transferTargets.push({
+        recordRow: [dateStr, processedAmount, "", category, store, memo],
+        amountForSum: processedAmount,
+        category: category,
+        store: store,
+        isSettled: isSettled
+      });
+
+      archiveItems.push({
+        result: "転記済",
+        dateStr: dateStr,
+        amount: processedAmount,
+        category: category,
+        store: store,
+        memo: memo,
+        source: source,
+        rawMerchant: rawMerchant,
+        matchMemo: matchMemo
+      });
+    } else {
+      // カテゴリ空欄、または手動で「除外」「転記済」になっている行もアーカイブへ退避
+      const archiveResult = status === "転記済" ? "転記済" : "個人消費(除外)";
+      archiveItems.push({
+        result: archiveResult,
+        dateStr: dateStr,
+        amount: Number.isFinite(amount) ? amount : rawAmount,
+        category: category,
+        store: store,
+        memo: memo,
+        source: source,
+        rawMerchant: rawMerchant,
+        matchMemo: matchMemo
+      });
+    }
+  }
+
+  if (validationErrors.length > 0) {
+    ui.alert(
+      "入力不足のため処理を中断しました",
+      "以下の行を修正してから再度実行してください：\n\n" + validationErrors.join("\n"),
+      ui.ButtonSet.OK
+    );
+    return;
+  }
+
+  if (archiveItems.length === 0) {
+    ui.alert("処理対象のデータがありません。");
+    return;
+  }
+
+  const excludedCount = archiveItems.length - transferTargets.length;
+  const totalAmount = transferTargets.reduce((sum, item) => sum + item.amountForSum, 0);
+
+  const confirmMsg =
+    `【転記対象（カテゴリ入力済）】 ${transferTargets.length} 件（合計 ¥${totalAmount.toLocaleString()}）\n` +
+    `【個人消費・除外（カテゴリ空欄）】 ${excludedCount} 件\n\n` +
+    `転記対象を「${RECORD_SHEET_NAME}」へ追記し、全 ${archiveItems.length} 件を「${ARCHIVE_SHEET_NAME}」へ退避して候補シートをクリアしますか？`;
+
+  const confirm = ui.alert("一括転記＆アーカイブの確認", confirmMsg, ui.ButtonSet.YES_NO);
+  if (confirm !== ui.Button.YES) {
+    return;
+  }
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    ui.alert("他の書き込み処理が実行中です。数秒後に再度お試しください。");
+    return;
+  }
+
+  try {
+    let recordRangeNote = "転記対象なし（アーカイブのみ実施）";
+
+    // 1. 「支出記録」シートへ一括書き込み
+    if (transferTargets.length > 0) {
+      const lastRecordRow = getActualLastRow_(recordSheet);
+      const startRow = lastRecordRow + 1;
+      const endRow = startRow + transferTargets.length - 1;
+
+      if (endRow > recordSheet.getMaxRows()) {
+        recordSheet.insertRowsAfter(recordSheet.getMaxRows(), endRow - recordSheet.getMaxRows());
+      }
+
+      const rowsToWrite = transferTargets.map((t) => t.recordRow);
+      const settledFlags = transferTargets.map((t) => [t.isSettled]);
+
+      recordSheet.getRange(startRow, 2, rowsToWrite.length, 6).setValues(rowsToWrite);
+      recordSheet.getRange(startRow, 9, settledFlags.length, 1).setValues(settledFlags);
+
+      registerToMasterIfNeeded_(
+        ss,
+        transferTargets.map((t) => t.category),
+        transferTargets.map((t) => t.store)
+      );
+
+      recordRangeNote = `「${RECORD_SHEET_NAME}」の ${startRow}〜${endRow} 行目へ ${transferTargets.length} 件（合計 ¥${totalAmount.toLocaleString()}）を転記`;
+    }
+
+    // 2. 「📦明細アーカイブ」へ全件退避（シートが無ければ自動作成＆非表示）
+    let archiveSheet = ss.getSheetByName(ARCHIVE_SHEET_NAME);
+    if (!archiveSheet) {
+      archiveSheet = ss.insertSheet(ARCHIVE_SHEET_NAME);
+      archiveSheet
+        .getRange(1, 1, 1, 10)
+        .setValues([["処理日時", "結果", "日付", "金額", "カテゴリ", "購入先", "備考", "取得元", "元の明細名", "突合メモ"]]);
+      archiveSheet.setFrozenRows(1);
+      archiveSheet.hideSheet();
+    }
+
+    const processedAt = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyy-MM-dd HH:mm");
+    const archiveRows = archiveItems.map((item) => [
+      processedAt,
+      item.result,
+      item.dateStr,
+      item.amount,
+      item.category,
+      item.store,
+      item.memo,
+      item.source,
+      item.rawMerchant,
+      item.matchMemo
+    ]);
+
+    const archiveStartRow = Math.max(2, archiveSheet.getLastRow() + 1);
+    const archiveEndRow = archiveStartRow + archiveRows.length - 1;
+    if (archiveEndRow > archiveSheet.getMaxRows()) {
+      archiveSheet.insertRowsAfter(archiveSheet.getMaxRows(), archiveEndRow - archiveSheet.getMaxRows());
+    }
+    archiveSheet.getRange(archiveStartRow, 1, archiveRows.length, 10).setValues(archiveRows);
+
+    // 3. 「📥明細候補」シートの値のみクリア（書式・プルダウン・条件付き書式を維持）
+    const emptyRows = candidateData.map(() => [false, "", "", "", "", "", "", "", "", ""]);
+    range.setValues(emptyRows);
+
+    SpreadsheetApp.flush();
+
+    ui.alert(
+      "処理完了",
+      `✅ ${recordRangeNote}\n📦 全 ${archiveRows.length} 件を「${ARCHIVE_SHEET_NAME}」へ退避し、候補シートをクリアしました！`,
+      ui.ButtonSet.OK
+    );
+  } catch (error) {
+    ui.alert("処理エラー", "処理中にエラーが発生しました：\n" + error.toString(), ui.ButtonSet.OK);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * 個別転記処理:
+ * 「📥明細候補」シートで取込チェック(A列=TRUE)が入った未転記行のみ「支出記録」シートへ転記
  */
 function transferCheckedCandidates() {
   const ui = SpreadsheetApp.getUi();
@@ -299,18 +531,15 @@ function transferCheckedCandidates() {
     const rowsToWrite = targets.map((t) => t.recordRow);
     const settledFlags = targets.map((t) => [t.isSettled]);
 
-    // A列(ID)・H列(合計)のARRAYFORMULAおよびI列チェックボックスを壊さずピンポイント書き込み
     recordSheet.getRange(startRow, 2, rowsToWrite.length, 6).setValues(rowsToWrite);
     recordSheet.getRange(startRow, 9, settledFlags.length, 1).setValues(settledFlags);
 
-    // 新規カテゴリ・購入先があればマスターシートへ自動追記
     registerToMasterIfNeeded_(
       ss,
       targets.map((t) => t.category),
       targets.map((t) => t.store)
     );
 
-    // 候補シート側の転記済み行を更新（チェック解除＆ステータスを「転記済」に）
     const statusRange = candidateSheet.getRange(2, 1, candidateData.length, 2);
     const statusValues = statusRange.getValues();
     for (let j = 0; j < targets.length; j++) {
@@ -336,7 +565,6 @@ function transferCheckedCandidates() {
 
 /**
  * 「📥明細候補」シートからステータスが「転記済」または「除外」の行をクリアし、残りを上詰め
- * （行削除ではなく値の上書きで行うため、チェックボックス・入力規則・条件付き書式が崩れない）
  */
 function clearProcessedCandidates() {
   const ui = SpreadsheetApp.getUi();
@@ -487,7 +715,6 @@ function registerToMasterIfNeeded_(ss, categoriesToCheck, storesToCheck) {
 
 /**
  * 店舗表記ゆれ一括クレンジング＆マスター重複整理用ユーティリティ関数
- * （必要な時にスプレッドシートメニューまたはGASエディタから手動実行可能）
  */
 function runDataCleansing() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
